@@ -38,19 +38,28 @@ jobs:
         with:
           gradle-version: 8.7
 
-      - name: Build Debug APK
-        working-directory: MeetAI-OfflineTTS
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Detect Gradle Root & Build Debug APK
+        run: |
+          GRADLE_FILE=$(find . -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -print -quit)
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "::error::Tidak ditemukan settings.gradle(.kts) di repository. Isi repo saat ini:"
+            find . -maxdepth 3 -not -path '*/.*'
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$GRADLE_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Ditemukan proyek Gradle di: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --no-daemon --stacktrace
 
       - name: Verify APK & Native Lib Output
-        working-directory: MeetAI-OfflineTTS
         run: |
-          ls -lh app/build/outputs/apk/debug/*.apk
-          unzip -l app/build/outputs/apk/debug/*.apk | grep libmeetai_core.so
+          ls -lh "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk
+          unzip -l "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk | grep libmeetai_core.so
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MeetAI-debug-apk
-          path: MeetAI-OfflineTTS/app/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
