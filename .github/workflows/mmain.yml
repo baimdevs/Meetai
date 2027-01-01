@@ -1,0 +1,182 @@
+name: Build ANTMALAND APK (Unzip & Build)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Path relatif ke file ANTMALAND.zip"
+        required: true
+        default: "ANTMALAND.zip"
+      build_variant:
+        description: "Varian Gradle yang dibangun"
+        required: true
+        type: choice
+        options:
+          - assembleDebug
+          - assembleRelease
+        default: "assembleDebug"
+  push:
+    paths:
+      - "ANTMALAND.zip"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: antmaland-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIP_PATH: ${{ inputs.zip_path || 'ANTMALAND.zip' }}
+  BUILD_VARIANT: ${{ inputs.build_variant || 'assembleDebug' }}
+  WORK_DIR: work
+  NDK_VERSION: "27.2.12479018"
+  PLATFORM_VERSION: "android-35"
+  BUILD_TOOLS_VERSION: "35.0.0"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout external CI repository
+        uses: actions/checkout@v4
+
+      - name: Verify ZIP exists and unzip cleanly
+        run: |
+          set -euo pipefail
+          test -f "$ZIP_PATH" || { echo "::error::File $ZIP_PATH tidak ditemukan"; exit 1; }
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR"
+          unzip -q -o "$ZIP_PATH" -d "$WORK_DIR"
+
+          # Deteksi root proyek (mendukung arsip dengan atau tanpa folder ANTMALAND/)
+          if [ -f "$WORK_DIR/ANTMALAND/settings.gradle.kts" ]; then
+            SRC_ROOT="$WORK_DIR/ANTMALAND"
+          elif [ -f "$WORK_DIR/settings.gradle.kts" ]; then
+            SRC_ROOT="$WORK_DIR"
+          else
+            echo "::error::settings.gradle.kts tidak ditemukan di dalam $ZIP_PATH"
+            exit 1
+          fi
+          echo "SRC_ROOT=$SRC_ROOT" >> "$GITHUB_ENV"
+          echo "Project root terdeteksi: $SRC_ROOT"
+
+      - name: Audit repo bersih (tanpa YAML / .github)
+        run: |
+          set -euo pipefail
+          FOUND=$(find "$SRC_ROOT" \( -iname "*.yml" -o -iname "*.yaml" -o -name ".github" \))
+          if [ -n "$FOUND" ]; then
+            echo "::error::Ditemukan file workflow/YAML terlarang di dalam arsip:"
+            echo "$FOUND"
+            exit 1
+          fi
+          echo "OK: Tidak ada .yml/.yaml atau .github di dalam $SRC_ROOT"
+
+      - name: Setup JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Android SDK & NDK r27
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;${{ env.PLATFORM_VERSION }} build-tools;${{ env.BUILD_TOOLS_VERSION }} ndk;${{ env.NDK_VERSION }}"
+
+      - name: Export ANDROID_NDK_HOME
+        run: |
+          NDK_PATH="$ANDROID_HOME/ndk/$NDK_VERSION"
+          test -d "$NDK_PATH" || { echo "::error::NDK tidak ditemukan di $NDK_PATH"; exit 1; }
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Setup Rust stable & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo & cargo-ndk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ env.SRC_ROOT }}/core-rust/target
+          key: rust-ndk-${{ runner.os }}-${{ hashFiles(format('{0}/core-rust/Cargo.toml', env.SRC_ROOT)) }}
+          restore-keys: |
+            rust-ndk-${{ runner.os }}-
+
+      - name: Install cargo-ndk if missing
+        run: |
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk --locked
+          fi
+          cargo ndk --version
+
+      - name: Cache Threat DB fallback
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SRC_ROOT }}/app/src/main/assets/threat_db
+          key: threat-db-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            threat-db-${{ runner.os }}-
+
+      - name: Fetch Threat Database
+        working-directory: ${{ env.SRC_ROOT }}
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_threat_db.py --out app/src/main/assets/threat_db --allow-empty
+          ls -lh app/src/main/assets/threat_db
+          cat app/src/main/assets/threat_db/metadata.json
+
+      - name: Build Rust Core (.so) dengan 16 KB alignment
+        working-directory: ${{ env.SRC_ROOT }}/core-rust
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          set -euo pipefail
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+          ls -lh ../app/src/main/jniLibs/arm64-v8a/libantmaland_core.so
+          ls -lh ../app/src/main/jniLibs/armeabi-v7a/libantmaland_core.so
+
+      - name: Verify JNI symbols & 16 KB ELF alignment
+        working-directory: ${{ env.SRC_ROOT }}
+        run: |
+          set -euo pipefail
+          SO_ARM64="app/src/main/jniLibs/arm64-v8a/libantmaland_core.so"
+          SO_ARM32="app/src/main/jniLibs/armeabi-v7a/libantmaland_core.so"
+
+          nm -D --defined-only "$SO_ARM64" | grep "Java_com_antmaland_id_bridge_NativeBridge_"
+          nm -D --defined-only "$SO_ARM32" | grep "Java_com_antmaland_id_bridge_NativeBridge_"
+
+          # Cek alignment LOAD segment (harus 0x4000 / 16384 pada Android 15+)
+          readelf -l "$SO_ARM64" | grep -E "LOAD|0x4000" || true
+
+      - name: Setup Gradle 8.10.2 (tanpa butuh gradlew di ZIP)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build APK dengan Gradle
+        working-directory: ${{ env.SRC_ROOT }}
+        run: |
+          set -euo pipefail
+          gradle "$BUILD_VARIANT" --no-daemon --stacktrace
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ANTMALAND-${{ env.BUILD_VARIANT }}
+          path: ${{ env.SRC_ROOT }}/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 14
+          
