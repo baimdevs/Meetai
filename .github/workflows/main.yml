@@ -39,9 +39,11 @@ jobs:
           gradle-version: 8.7
 
       - name: Build Debug APK
+        working-directory: MeetAI-OfflineTTS
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Verify APK & Native Lib Output
+        working-directory: MeetAI-OfflineTTS
         run: |
           ls -lh app/build/outputs/apk/debug/*.apk
           unzip -l app/build/outputs/apk/debug/*.apk | grep libmeetai_core.so
@@ -50,5 +52,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: MeetAI-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: MeetAI-OfflineTTS/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
