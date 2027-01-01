@@ -51,29 +51,29 @@ jobs:
           mkdir -p "$WORK_DIR"
           unzip -q -o "$ZIP_PATH" -d "$WORK_DIR"
 
-      - name: Detect project root
+      - name: Detect project root & audit structure
         run: |
           set -euo pipefail
           GRADLE_FILE=$(find "$WORK_DIR" -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -print -quit)
           if [ -z "$GRADLE_FILE" ]; then
-            echo "::error::Tidak ditemukan settings.gradle(.kts) di dalam $ZIP_PATH. Isi $WORK_DIR:"
+            echo "::error::settings.gradle(.kts) tidak ditemukan di dalam $ZIP_PATH"
             find "$WORK_DIR" -maxdepth 3
             exit 1
           fi
           SRC_ROOT=$(dirname "$GRADLE_FILE")
           echo "SRC_ROOT=$SRC_ROOT" >> "$GITHUB_ENV"
-          echo "Project root terdeteksi: $SRC_ROOT"
 
-      - name: Verify no YAML / .github inside unzipped project
-        run: |
-          set -euo pipefail
+          # Pastikan tidak ada YAML / .github di dalam proyek
           FOUND=$(find "$SRC_ROOT" \( -iname "*.yml" -o -iname "*.yaml" -o -name ".github" \))
           if [ -n "$FOUND" ]; then
-            echo "::error::Ditemukan file workflow/YAML terlarang di dalam proyek:"
+            echo "::error::Ditemukan file YAML/.github terlarang:"
             echo "$FOUND"
             exit 1
           fi
-          echo "OK: Bersih tanpa .yml/.yaml atau .github"
+
+          # Pastikan proguard-rules.pro ada untuk build release
+          test -f "$SRC_ROOT/app/proguard-rules.pro" || { echo "::error::app/proguard-rules.pro tidak ditemukan"; exit 1; }
+          echo "OK: Project root=$SRC_ROOT (bersih tanpa YAML & proguard-rules.pro tersedia)"
 
       - name: Setup JDK 17 (Temurin)
         uses: actions/setup-java@v4
@@ -131,13 +131,35 @@ jobs:
           restore-keys: |
             threat-db-${{ runner.os }}-
 
-      - name: Fetch Threat Database
+      - name: Fetch & validate Threat Database
         working-directory: ${{ env.SRC_ROOT }}
         run: |
           set -euo pipefail
+          python3 -m py_compile scripts/fetch_threat_db.py
           python3 scripts/fetch_threat_db.py --out app/src/main/assets/threat_db --allow-empty
           ls -lh app/src/main/assets/threat_db
           cat app/src/main/assets/threat_db/metadata.json
+
+      - name: Test Bloom filter 64-bit parity (Python vs Rust)
+        working-directory: ${{ env.SRC_ROOT }}
+        run: |
+          python3 - << 'EOF'
+          import struct, sys
+          sys.path.insert(0, "scripts")
+          import fetch_threat_db as m
+          MASK = 0xFFFFFFFFFFFFFFFF
+          domains = ["login-palsu.example", "phish-bank.test", "cek-resiku.invalid"]
+          bloom = m.build_bloom_filter(domains)
+          magic, ver, k, _, num_bits = struct.unpack("<4sBBHQ", bloom[:16])
+          assert magic == b"ANTM" and ver == 1
+          for d in domains:
+              data = d.encode("utf-8")
+              h1 = m.fnv1a_64(data, 0xCBF29CE484222325)
+              h2 = (m.fnv1a_64(data, 0x84222325CBF29CE4) | 1) & MASK
+              rust_idx = [((h1 + ((i * h2) & MASK)) & MASK) % num_bits for i in range(k)]
+              assert m.bloom_indices(d, k, num_bits) == rust_idx, f"Mismatch pada {d}"
+          print("OK: Bloom filter Python & Rust 100% sinkron")
+          EOF
 
       - name: Build Rust Core (.so) dengan 16 KB alignment
         working-directory: ${{ env.SRC_ROOT }}/core-rust
@@ -177,3 +199,4 @@ jobs:
           path: ${{ env.SRC_ROOT }}/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
           retention-days: 14
+          
