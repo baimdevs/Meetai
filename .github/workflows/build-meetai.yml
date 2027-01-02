@@ -1,0 +1,132 @@
+name: Build MeetAI APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Path relatif ke file ZIP proyek MeetAI"
+        required: true
+        default: "MeetAI-OfflineTTS-Android.zip"
+      build_variant:
+        description: "Varian Gradle yang dibangun"
+        required: true
+        type: choice
+        options:
+          - assembleDebug
+          - assembleRelease
+        default: "assembleDebug"
+  push:
+    branches: [ main, master ]
+    paths:
+      - "MeetAI-OfflineTTS-Android.zip"
+      - ".github/workflows/build-meetai.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-meetai-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIP_PATH: ${{ inputs.zip_path || 'MeetAI-OfflineTTS-Android.zip' }}
+  BUILD_VARIANT: ${{ inputs.build_variant || 'assembleDebug' }}
+  WORK_DIR: work-meetai
+  NDK_VERSION: "27.2.12479018"
+  PLATFORM_VERSION: "android-35"
+  BUILD_TOOLS_VERSION: "35.0.0"
+  CMAKE_VERSION: "3.22.1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Unzip MeetAI Project
+        run: |
+          set -euo pipefail
+          test -f "$ZIP_PATH" || { echo "::error::File $ZIP_PATH tidak ditemukan di root repo"; exit 1; }
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR"
+          unzip -q -o "$ZIP_PATH" -d "$WORK_DIR"
+
+          GRADLE_FILE=$(find "$WORK_DIR" -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -print -quit)
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "::error::Tidak ditemukan settings.gradle(.kts) di dalam $ZIP_PATH. Isi $WORK_DIR:"
+            find "$WORK_DIR" -maxdepth 3
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$GRADLE_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Ditemukan proyek Gradle MeetAI di: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android SDK, CMake & NDK
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
+          test -n "$SDKMANAGER" || { echo "::error::sdkmanager tidak ditemukan di $SDK_DIR/cmdline-tools"; exit 1; }
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          set -o pipefail
+
+          "$SDKMANAGER" \
+            "platforms;${PLATFORM_VERSION}" \
+            "build-tools;${BUILD_TOOLS_VERSION}" \
+            "cmake;${CMAKE_VERSION}" \
+            "ndk;${NDK_VERSION}"
+
+          NDK_PATH="$SDK_DIR/ndk/${NDK_VERSION}"
+          test -d "$NDK_PATH" || { echo "::error::NDK tidak ditemukan di $NDK_PATH"; exit 1; }
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build MeetAI APK
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          gradle "$BUILD_VARIANT" --no-daemon --stacktrace
+
+      - name: Verify APK & Native Lib Output
+        run: |
+          set -euo pipefail
+          if [ "$BUILD_VARIANT" = "assembleRelease" ]; then
+            APK_DIR="$PROJECT_DIR/app/build/outputs/apk/release"
+          else
+            APK_DIR="$PROJECT_DIR/app/build/outputs/apk/debug"
+          fi
+          echo "APK_DIR=$APK_DIR" >> "$GITHUB_ENV"
+          ls -lh "$APK_DIR"/*.apk
+          for apk in "$APK_DIR"/*.apk; do
+            echo "=== Isi native lib di $apk ==="
+            unzip -l "$apk" | grep -E "lib/.*/libmeetai_core\.so" || {
+              echo "::error::libmeetai_core.so tidak ditemukan di $apk"
+              exit 1
+            }
+          done
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeetAI-${{ env.BUILD_VARIANT }}-apk
+          path: ${{ env.APK_DIR }}/*.apk
+          if-no-files-found: error
